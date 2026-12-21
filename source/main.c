@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <3ds.h>
 #include <mpg123.h>
 #include <dirent.h>
@@ -25,6 +26,7 @@ static unsigned char *img; static int iw, ih, wide, sx, sy;
 static char *text; static size_t tlen; static int *starts, ntext, is_epub;
 static volatile int quit, paused, skip;
 
+static char bdir[256]=DIR_, mdir[256]=DIR_; static int shuffle,resume=1,dark,rtl=1,lastsel;
 static int ext(const char *n, const char *e){size_t a=strlen(n),b=strlen(e);return a>b&&!strcasecmp(n+a-b,e);}
 static int cmp(const void *a,const void *b){return strcasecmp(a,b);}
 
@@ -32,8 +34,8 @@ static void audio(void *arg){
     mpg123_handle *m=mpg123_new(NULL,NULL);
     s16 *buf=linearAlloc(2*16384); ndspWaveBuf w[2];
     while(!quit && nsongs){
-        char path[512]; long rate; int ch,enc,i=0;
-        snprintf(path,sizeof path,DIR_"%s",songs[track]); skip=0;
+        char path[600]; long rate; int ch,enc,i=0;
+        snprintf(path,sizeof path,"%s%s",mdir,songs[track]); skip=0;
         mpg123_format_none(m);
         for(int r=0;r<3;r++){long rr[]={48000,44100,32000};mpg123_format(m,rr[r],MPG123_MONO|MPG123_STEREO,MPG123_ENC_SIGNED_16);}
         if(mpg123_open(m,path)==MPG123_OK && mpg123_getformat(m,&rate,&ch,&enc)==MPG123_OK){
@@ -50,57 +52,9 @@ static void audio(void *arg){
             while(!quit&&!skip&&ndspChnIsPlaying(0))svcSleepThread(10000000);
             mpg123_close(m);
         } else svcSleepThread(200000000);
-        ndspChnWaveBufClear(0); track=(track+1)%nsongs;
+        ndspChnWaveBufClear(0); track=shuffle&&nsongs>1?(track+1+rand()%(nsongs-1))%nsongs:(track+1)%nsongs;
     }
     linearFree(buf); mpg123_delete(m);
-}
-
-static void put(u8 *fb,int x,int y,int r,int g,int b){u8 *p=fb+(y*240+x)*3;p[0]=b;p[1]=g;p[2]=r;}
-
-static void draw(void){
-    u8 *fb=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,NULL,NULL);
-    memset(fb,is_epub?235:0,240*320*3);
-    if(is_epub&&text){
-        const u8 *font=(const u8*)consoleGetDefault()->font.gfx;
-        const char *s=text+starts[page],*end=text+starts[page+1];
-        for(int col=0,row=0;s<end;s++){
-            if(*s=='\n'){row++;col=0;continue;}
-            for(int y=0;y<8;y++)for(int x=0;x<8;x++)
-                if(font[(u8)*s*8+y]&(0x80>>x))put(fb,4+col*8+x,4+row*10+y,20,20,20);
-            if(++col==COLS){row++;col=0;}
-        }
-    } else if(img){
-        float k=240.f/iw; if(!wide&&320.f/ih<k)k=320.f/ih; if(wide==2)k*=2;
-        int dw=iw*k,dh=ih*k;
-        if(sx>dw-240)sx=dw-240;
-        if(sx<0)sx=0;
-        if(sy>dh-320)sy=dh-320;
-        if(sy<0)sy=0;
-        for(int y=0;y<320&&y<dh;y++)for(int x=0;x<240&&x<dw;x++){
-            int ix=(x+sx)/k,iy=(y+sy)/k;
-            if(ix<iw&&iy<ih){u8 *p=img+(iy*iw+ix)*3;put(fb,x,y,p[0],p[1],p[2]);}
-        }
-    }
-    gfxFlushBuffers();
-}
-
-static void status(const char *msg){
-    consoleClear();
-    int total=is_epub?ntext:npages;
-    printf("Page %d/%d  %s\n\nMusic: %s%s\n\n",total?page+1:0,total,msg,nsongs?songs[track]:"no MP3s",paused?" (paused)":"");
-    printf("A/R next  B/L back\nY fit/width/zoom  D-pad scroll\nX pause  SELECT+R next song\nSTART exit\n\nLibrary (SELECT+Up/Down, SELECT+A):\n");
-    for(int i=sel>8?sel-8:0,n=0;i<nbooks&&n<12;i++,n++)printf("%c %.38s\n",i==sel?'>':' ',books[i]);
-    if(!nbooks)printf("Put .cbz/.epub/.mp3 in SD:/reader\n");
-}
-
-static void save(void){FILE *f=fopen(DIR_"last.txt","w");if(f){fprintf(f,"%d\n%s\n",page,books[sel]);fclose(f);}}
-
-static void load_page(void){
-    if(is_epub||!npages)return;
-    stbi_image_free(img);img=NULL;sx=sy=0;
-    size_t n;void *d=mz_zip_reader_extract_file_to_heap(&zip,pages[page],&n,0);
-    int c;if(d){img=stbi_load_from_memory(d,n,&iw,&ih,&c,3);mz_free(d);}
-    if(!img)status("Page failed (too big?)");
 }
 
 /* strips tags, keeps paragraph breaks, maps non-ASCII punctuation */
@@ -137,72 +91,265 @@ static void paginate(void){
     starts[ntext]=tlen;
 }
 
-static void open_book(int at){
-    char path[512];snprintf(path,sizeof path,DIR_"%s",books[sel]);
+
+static u8 *fb; static int fh;
+static void target(gfxScreen_t s){fb=gfxGetFramebuffer(s,GFX_LEFT,NULL,NULL);fh=s==GFX_TOP?400:320;}
+static void put(int x,int y,int r,int g,int b){if(x<0||y<0||x>=240||y>=fh)return;u8 *p=fb+(y*240+x)*3;p[0]=b;p[1]=g;p[2]=r;}
+static void fill(int v){memset(fb,v,240*fh*3);}
+static void str(int x,int y,const char *s,int n,int v){
+    const u8 *font=(const u8*)consoleGetDefault()->font.gfx;
+    for(;*s&&*s!='\n'&&n--;s++,x+=8)for(int j=0;j<8;j++)for(int i=0;i<8;i++)
+        if(font[(u8)*s*8+j]&(0x80>>i))put(x+i,y+j,v,v,v);
+}
+static void box(int x,int y,int w,int h){
+    for(int t=0;t<2;t++){for(int i=0;i<w;i++){put(x+i,y+t,230,40,40);put(x+i,y+h-1-t,230,40,40);}
+    for(int i=0;i<h;i++){put(x+t,y+i,230,40,40);put(x+w-1-t,y+i,230,40,40);}}
+}
+static void show(void){gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();}
+static void message(const char *m){target(GFX_TOP);fill(0);str(8,190,m,28,255);target(GFX_BOTTOM);fill(0);show();}
+/* draws src scaled by k (16.16 step), offset by ox,oy */
+static void blit(const u8 *s,int w,int h,float k,int ox,int oy,int dx,int dy){
+    int dw=w*k,dhh=h*k,st=65536/k;
+    for(int y=0;y<fh&&y+oy<dhh;y++){const u8 *row=s+(((y+oy)*st)>>16)*w*3;
+        for(int x=0;x<240&&x+ox<dw;x++){const u8 *p=row+(((x+ox)*st)>>16)*3;put(x+dx,y+dy,p[0],p[1],p[2]);}}
+}
+
+static const float Z[]={1,1.5f,2,3};
+static void draw(void){
+    int total=is_epub?ntext:npages; char info[64];
+    snprintf(info,sizeof info,"%d/%d%s",total?page+1:0,total,paused?" paused":"");
+    if(is_epub){
+        int bg=dark?0:235,fg=dark?200:20;
+        target(GFX_TOP);fill(bg);str(8,8,books[lastsel],28,fg);str(8,24,info,28,fg);
+        if(nsongs)str(8,48,songs[track],28,fg);
+        str(8,380,"SELECT library START settings",29,fg);
+        target(GFX_BOTTOM);fill(bg);
+        const char *s=text+starts[page],*end=text+starts[page+1];
+        for(int row=0;s<end&&row<ROWS;row++){
+            int n=0;while(s+n<end&&n<COLS&&s[n]!='\n')n++;
+            str(4,4+row*10,s,n,fg);s+=n;if(s<end&&*s=='\n')s++;
+        }
+    } else {
+        target(GFX_TOP);fill(0);
+        float k=240.f/iw*Z[wide];
+        if(img){
+            int mx=iw*k-240,my=ih*k-400;
+            if(sx>mx)sx=mx;
+            if(sx<0)sx=0;
+            if(sy>my)sy=my;
+            if(sy<0)sy=0;
+            blit(img,iw,ih,k,sx,sy,0,0);
+        } else str(8,190,"Cannot show this page",28,255);
+        target(GFX_BOTTOM);fill(0);
+        if(img){
+            float f=240.f/iw;if(304.f/ih<f)f=304.f/ih;
+            int px=(240-(int)(iw*f))/2;
+            blit(img,iw,ih,f,0,0,px,0);
+            float r=f/k;int bw=240*r,bh=400*r;
+            if(bw>iw*f)bw=iw*f;
+            if(bh>ih*f)bh=ih*f;
+            box(px+sx*r,sy*r,bw,bh);
+        }
+        str(8,308,info,28,255);
+    }
+    show();
+}
+
+static void save(void){
+    if(!(is_epub?ntext:npages))return;
+    char p[600];snprintf(p,sizeof p,DIR_".data/%s.pos",books[lastsel]);
+    FILE *f=fopen(p,"w");if(f){fprintf(f,"%d",page);fclose(f);}
+    f=fopen(DIR_".data/last","w");if(f){fputs(books[lastsel],f);fclose(f);}
+}
+static void start_view(void){sy=0;sx=rtl?100000:0;}
+static void load_page(void){
+    if(is_epub||!npages)return;
+    stbi_image_free(img);img=NULL;start_view();
+    size_t n;void *d=mz_zip_reader_extract_file_to_heap(&zip,pages[page],&n,0);
+    int c;if(d){img=stbi_load_from_memory(d,n,&iw,&ih,&c,3);mz_free(d);}
+}
+static void close_book(void){
     mz_zip_reader_end(&zip);memset(&zip,0,sizeof zip);
-    stbi_image_free(img);img=NULL;free(text);text=NULL;free(starts);starts=NULL;tlen=0;npages=ntext=0;
-    is_epub=ext(path,".epub");
-    status("Opening...");gfxFlushBuffers();
-    if(!mz_zip_reader_init_file(&zip,path,0)){status("Cannot open");return;}
+    stbi_image_free(img);img=NULL;free(text);text=NULL;free(starts);starts=NULL;tlen=0;npages=ntext=is_epub=0;
+}
+static int isimg(const char *n){return ext(n,".jpg")||ext(n,".jpeg")||ext(n,".png");}
+static int open_book(void){
+    char path[600];snprintf(path,sizeof path,"%s%s",bdir,books[sel]);
+    close_book();message("Opening...");
+    is_epub=ext(path,".epub");lastsel=sel;
+    if(!mz_zip_reader_init_file(&zip,path,0))return 0;
     for(unsigned i=0;i<mz_zip_reader_get_num_files(&zip);i++){
         char n[256];mz_zip_reader_get_filename(&zip,i,n,sizeof n);
         if(is_epub){
             if(ext(n,".html")||ext(n,".xhtml")||ext(n,".htm")){size_t len;char *h=mz_zip_reader_extract_to_heap(&zip,i,&len,0);
                 if(h){h=realloc(h,len+4);memset(h+len,0,4);add_html(h,len);free(h);}}
-        } else if((ext(n,".jpg")||ext(n,".jpeg")||ext(n,".png"))&&npages<2048)strcpy(pages[npages++],n);
+        } else if(isimg(n)&&npages<2048)strcpy(pages[npages++],n);
     }
-    if(is_epub&&tlen)paginate(); else is_epub=0;
+    if(is_epub&&tlen)paginate();
     qsort(pages,npages,256,cmp);
-    int total=is_epub?ntext:npages;
-    page=at<total?at:0;
-    status("");load_page();
+    int total=is_epub?ntext:npages,at=0;
+    if(!total){is_epub=0;return 0;}
+    char p[600];snprintf(p,sizeof p,DIR_".data/%s.pos",books[sel]);
+    FILE *f=fopen(p,"r");if(f){if(fscanf(f,"%d",&at)!=1)at=0;fclose(f);}
+    page=at>=0&&at<total?at:0;load_page();save();return 1;
+}
+
+#define TW 100
+#define TH 146
+static u8 thumb[TW*TH*3];
+/* cached cover; returns 0 if the book has none */
+static int cover(int b){
+    char c[600],path[600];snprintf(c,sizeof c,DIR_".data/%s.cov",books[b]);
+    FILE *f=fopen(c,"rb");if(f){int ok=fread(thumb,1,sizeof thumb,f)==sizeof thumb;fclose(f);if(ok)return 1;}
+    snprintf(path,sizeof path,"%s%s",bdir,books[b]);
+    mz_zip_archive z;memset(&z,0,sizeof z);
+    if(!mz_zip_reader_init_file(&z,path,0))return 0;
+    char best[256]="",n[256];int epub=ext(path,".epub"),found=0;
+    for(unsigned i=0;i<mz_zip_reader_get_num_files(&z);i++){
+        mz_zip_reader_get_filename(&z,i,n,sizeof n);
+        if(!isimg(n))continue;
+        int isc=epub&&strcasestr(n,"cover");
+        if(!best[0]||(isc&&!found)||(isc==found&&strcasecmp(n,best)<0)){strcpy(best,n);found=isc;}
+    }
+    size_t len;void *d=best[0]?mz_zip_reader_extract_file_to_heap(&z,best,&len,0):NULL;
+    mz_zip_reader_end(&z);
+    int w,h,ch;u8 *s=d?stbi_load_from_memory(d,len,&w,&h,&ch,3):NULL;mz_free(d);
+    if(!s)return 0;
+    for(int y=0;y<TH;y++)for(int x=0;x<TW;x++)memcpy(thumb+(y*TW+x)*3,s+((y*h/TH)*w+x*w/TW)*3,3);
+    stbi_image_free(s);
+    f=fopen(c,"wb");if(f){fwrite(thumb,1,sizeof thumb,f);fclose(f);}
+    return 1;
+}
+static void scan(const char *dir,char (*list)[256],int *n,const char *a,const char *b){
+    *n=0;DIR *d=opendir(dir);struct dirent *e;
+    while(d&&(e=readdir(d)))if(e->d_name[0]!='.'&&(ext(e->d_name,a)||(b&&ext(e->d_name,b)))&&*n<MAXF)snprintf(list[(*n)++],256,"%s",e->d_name);
+    if(d)closedir(d);
+    qsort(list,*n,256,cmp);
+}
+static void library_draw(void){
+    target(GFX_TOP);fill(30);
+    for(int i=0,b=sel/4*4;i<4&&b<nbooks;i++,b++){
+        int x=14+(i%2)*112,y=20+(i/2)*180,has=cover(b);
+        target(GFX_TOP);
+        if(has)for(int j=0;j<TH;j++)for(int k=0;k<TW;k++){u8 *p=thumb+(j*TW+k)*3;put(x+k,y+j,p[0],p[1],p[2]);}
+        else {for(int l=0;l<8&&l*12<(int)strlen(books[b]);l++)str(x+2,y+20+l*10,books[b]+l*12,12,255);}
+        if(b==sel)box(x-4,y-4,TW+8,TH+8);
+    }
+    target(GFX_BOTTOM);fill(0);
+    if(nbooks){for(int l=0;l<4&&l*28<(int)strlen(books[sel]);l++)str(8,20+l*12,books[sel]+l*28,28,255);}
+    else str(8,20,"No books found",28,255);
+    str(8,270,"D-pad move  A open",28,180);str(8,285,"B back  START settings",28,180);
+    show();
+}
+
+/* folder picker: A enter, B up, Y choose, X cancel */
+static void pick(char *out){
+    static char dirs[MAXF][256];char cur[256]="sdmc:/";int at=0;
+    while(aptMainLoop()){
+        int n=0;DIR *d=opendir(cur);struct dirent *e;
+        while(d&&(e=readdir(d)))if(e->d_type==DT_DIR&&e->d_name[0]!='.'&&n<MAXF)snprintf(dirs[n++],256,"%s",e->d_name);
+        if(d)closedir(d);
+        qsort(dirs,n,256,cmp);
+        if(at>=n)at=n?n-1:0;
+        target(GFX_TOP);fill(0);str(8,8,cur,28,255);
+        for(int i=at/30*30,r=0;i<n&&r<30;i++,r++){str(8,32+r*11,i==at?">":" ",1,255);str(20,32+r*11,dirs[i],27,255);}
+        target(GFX_BOTTOM);fill(0);str(8,20,"A open folder  B up",28,255);str(8,35,"Y use this one X cancel",28,255);show();
+        u32 k=0;while(aptMainLoop()&&!k){hidScanInput();k=hidKeysDown();gspWaitForVBlank();}
+        if(k&KEY_X)return;
+        if(k&KEY_Y){strcpy(out,cur);return;}
+        if(k&KEY_UP&&at>0)at--;
+        if(k&KEY_DOWN)at++;
+        if(k&KEY_A&&n&&strlen(cur)+strlen(dirs[at])<254){strcat(cur,dirs[at]);strcat(cur,"/");at=0;}
+        if(k&KEY_B&&strlen(cur)>6){cur[strlen(cur)-1]=0;strrchr(cur,'/')[1]=0;at=0;}
+    }
+}
+static void config(int write){
+    FILE *f=fopen(DIR_"settings.txt",write?"w":"r");if(!f)return;
+    if(write)fprintf(f,"%s\n%s\n%d %d %d %d %d\n",bdir,mdir,shuffle,resume,dark,rtl,wide);
+    else if(fscanf(f,"%255[^\n]\n%255[^\n]\n%d %d %d %d %d",bdir,mdir,&shuffle,&resume,&dark,&rtl,&wide)<2){strcpy(bdir,DIR_);strcpy(mdir,DIR_);}
+    wide&=3;fclose(f);
+}
+static Thread th;static int dsp;
+static void music(int on){
+    if(th){quit=1;threadJoin(th,U64_MAX);threadFree(th);th=NULL;}
+    quit=0;if(!on)return;
+    scan(mdir,songs,&nsongs,".mp3",NULL);track=0;paused=0;
+    s32 prio=0x30;svcGetThreadPriority(&prio,CUR_THREAD_HANDLE);
+    if(dsp&&nsongs)th=threadCreate(audio,NULL,32*1024,prio-1,-2,false);
+}
+/* returns 1 to exit the app */
+static int settings(void){
+    int at=0;const char *yn[]={"off","on"};
+    while(aptMainLoop()){
+        char l[8][40];
+        snprintf(l[0],40,"Books folder");snprintf(l[1],40,"Music folder");
+        snprintf(l[2],40,"Shuffle: %s",yn[!!shuffle]);snprintf(l[3],40,"Resume on start: %s",yn[!!resume]);
+        snprintf(l[4],40,"Dark text mode: %s",yn[!!dark]);snprintf(l[5],40,"Manga (right to left): %s",yn[!!rtl]);
+        snprintf(l[6],40,"Comic zoom: %d%%",(int)(Z[wide]*100));snprintf(l[7],40,"Exit app");
+        target(GFX_TOP);fill(0);str(8,8,"Settings",28,255);
+        for(int i=0;i<8;i++){str(8,40+i*20,i==at?">":" ",1,255);str(20,40+i*20,l[i],27,255);}
+        str(8,230,"Books:",28,180);str(8,242,bdir,28,255);str(8,262,"Music:",28,180);str(8,274,mdir,28,255);
+        target(GFX_BOTTOM);fill(0);str(8,20,"A change   B back",28,255);show();
+        u32 k=0;while(aptMainLoop()&&!k){hidScanInput();k=hidKeysDown();gspWaitForVBlank();}
+        if(k&(KEY_B|KEY_START))break;
+        if(k&KEY_UP&&at>0)at--;
+        if(k&KEY_DOWN&&at<7)at++;
+        if(!(k&KEY_A))continue;
+        if(at==0){pick(bdir);close_book();scan(bdir,books,&nbooks,".cbz",".epub");sel=0;}
+        if(at==1){pick(mdir);music(1);}
+        if(at==2)shuffle=!shuffle;
+        if(at==3)resume=!resume;
+        if(at==4)dark=!dark;
+        if(at==5)rtl=!rtl;
+        if(at==6)wide=(wide+1)&3;
+        if(at==7){config(1);return 1;}
+    }
+    config(1);return 0;
 }
 
 int main(void){
-    gfxInitDefault();gfxSetScreenFormat(GFX_BOTTOM,GSP_BGR8_OES);gfxSetDoubleBuffering(GFX_BOTTOM,false);
-    consoleInit(GFX_TOP,NULL);
-    mkdir(DIR_,0777);
-    DIR *d=opendir(DIR_);struct dirent *e;
-    while(d&&(e=readdir(d))){
-        if(e->d_name[0]=='.')continue;
-        if((ext(e->d_name,".cbz")||ext(e->d_name,".epub"))&&nbooks<MAXF)snprintf(books[nbooks++],256,"%s",e->d_name);
-        else if(ext(e->d_name,".mp3")&&nsongs<MAXF)snprintf(songs[nsongs++],256,"%s",e->d_name);
-    }
-    if(d)closedir(d);
-    qsort(books,nbooks,256,cmp);qsort(songs,nsongs,256,cmp);
-    int dsp=R_SUCCEEDED(ndspInit());mpg123_init();
-    Thread t=NULL;s32 prio=0x30;svcGetThreadPriority(&prio,CUR_THREAD_HANDLE);
-    if(dsp&&nsongs)t=threadCreate(audio,NULL,32*1024,prio-1,-2,false);
-    int last=0;char name[256]="";FILE *f=fopen(DIR_"last.txt","r");
-    if(f){if(fscanf(f,"%d\n%255[^\n]",&last,name)!=2)name[0]=0;fclose(f);}
-    status(dsp?"":"No sound: run DSP1");
-    for(int i=0;i<nbooks;i++)if(!strcmp(books[i],name)){sel=i;open_book(last);}
-    draw();
-    int shown=track;
+    gfxInitDefault();
+    gfxSetScreenFormat(GFX_TOP,GSP_BGR8_OES);gfxSetScreenFormat(GFX_BOTTOM,GSP_BGR8_OES);
+    mkdir(DIR_,0777);mkdir(DIR_".data",0777);
+    wide=2;config(0);
+    scan(bdir,books,&nbooks,".cbz",".epub");
+    dsp=R_SUCCEEDED(ndspInit());mpg123_init();music(1);
+    int reading=0,dirty=1,shown=track;
+    char name[256]="";FILE *f=fopen(DIR_".data/last","r");
+    if(f){if(!fgets(name,sizeof name,f))name[0]=0;fclose(f);}
+    for(int i=0;i<nbooks;i++)if(!strcmp(books[i],name)){sel=i;if(resume)reading=open_book();}
     while(aptMainLoop()){
+        if(shown!=track){shown=track;if(reading&&is_epub)dirty=1;}
+        if(dirty){if(reading)draw();else library_draw();dirty=0;}
         hidScanInput();u32 k=hidKeysDown(),h=hidKeysHeld();
-        int redraw=0,info=0,total=is_epub?ntext:npages,old=page;
-        if(k&KEY_START)break;
-        if(h&KEY_SELECT){
-            if(k&KEY_DUP&&sel>0){sel--;info=1;}
-            if(k&KEY_DDOWN&&sel<nbooks-1){sel++;info=1;}
-            if(k&KEY_A&&nbooks){open_book(0);save();redraw=1;}
-            if(k&KEY_R)skip=1;
-        } else {
-            if(k&(KEY_A|KEY_R)&&page<total-1)page++;
-            if(k&(KEY_B|KEY_L)&&page>0)page--;
-            if(k&KEY_Y){wide=(wide+1)%3;sx=sy=0;redraw=1;}
-            if(k&KEY_X){paused=!paused;ndspChnSetPaused(0,paused);info=1;}
+        if(k&KEY_START){if(settings())break;reading=reading&&(is_epub?ntext:npages);dirty=1;continue;}
+        if(k&KEY_X){paused=!paused;ndspChnSetPaused(0,paused);dirty=reading;}
+        if(k&KEY_TOUCH){skip=1;continue;}
+        if(reading){
+            int total=is_epub?ntext:npages,old=page;
+            if(k&KEY_SELECT){reading=0;dirty=1;continue;}
+            {
+                if(k&(KEY_A|KEY_R)&&page<total-1)page++;
+                if(k&(KEY_B|KEY_L)&&page>0)page--;
+            }
+            if(k&KEY_Y&&!is_epub){wide=(wide+1)&3;dirty=1;}
             int dx=!!(h&KEY_RIGHT)-!!(h&KEY_LEFT),dy=!!(h&KEY_DOWN)-!!(h&KEY_UP);
-            if(img&&(dx||dy)){sx+=dx*16;sy+=dy*16;redraw=1;}
+            if(img&&(dx||dy)){int ox=sx,oy=sy;sx+=dx*14;sy+=dy*14;draw();if(sx==ox&&sy==oy)gspWaitForVBlank();continue;}
+            if(page!=old){load_page();save();dirty=1;}
+        } else {
+            int old=sel;
+            if(k&KEY_LEFT)sel--;
+            if(k&KEY_RIGHT)sel++;
+            if(k&KEY_UP)sel-=2;
+            if(k&KEY_DOWN)sel+=2;
+            if(sel>=nbooks)sel=nbooks-1;
+            if(sel<0)sel=0;
+            if(sel!=old)dirty=1;
+            if(k&KEY_A&&nbooks){reading=open_book();dirty=1;if(!reading){message("Cannot open book");svcSleepThread(1500000000LL);}}
+            if(k&KEY_B&&(is_epub?ntext:npages)){sel=lastsel;reading=1;dirty=1;}
         }
-        if(page!=old){load_page();save();redraw=info=1;}
-        if(shown!=track){shown=track;info=1;}
-        if(info||redraw)status("");
-        if(redraw)draw();
         gspWaitForVBlank();
     }
-    quit=1;if(t){threadJoin(t,U64_MAX);threadFree(t);}
-    if(dsp)ndspExit();
+    music(0);if(dsp)ndspExit();
     mpg123_exit();gfxExit();return 0;
 }
