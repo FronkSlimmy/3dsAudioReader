@@ -13,7 +13,7 @@ An EPUB and CBZ reader for Nintendo 3DS that plays your MP3s while you read. Hol
 You need a 3DS with custom firmware (Luma3DS) and FBI.
 1. Download `reader.cia` from Releases and copy it to your SD card.
 2. Install it with FBI.
-3. Put `.epub`, `.cbz` and `.mp3` files in `/reader` on the SD card.
+3. Put `.epub`, `.cbz` and `.mp3` files in `/reader` or route your own directory on the SD card.
 
 No sound? Dump your DSP firmware (Luma's Rosalina menu, or DSP1).
 
@@ -27,3 +27,8 @@ libctru, mpg123, miniz, stb_image, DejaVu fonts, GNU FreeFont.
 
 ## AI disclosure
 The app's code and this documentation were written with an AI (Claude).
+
+## Prompter
+FronkSlimmy
+
+Feel free to edit and remix "my" code! Open Source!
