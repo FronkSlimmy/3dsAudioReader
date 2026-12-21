@@ -95,17 +95,31 @@ static void paginate(void){
 
 
 static u8 *fb; static int fh;
+#include "fonts.h"
+/* background, text, accent */
+static const struct{const char *name;u32 bg,fg,ac;}T[]={
+ {"Terminal",0x000000,0xFFFFFF,0xE62828},{"Paper",0xEBEBEB,0x141414,0xB03030},{"Night",0x000000,0xC8C8C8,0x5A78B4},
+ {"Sakura",0xFDEBF0,0x5A2D42,0xE0709A},{"Matcha",0xE6EDD5,0x2F4228,0x7A9B48},{"Midnight Ocean",0x0B1D33,0xCDE7F5,0x35C4C0},
+ {"Sunset",0x2B1638,0xFFE3C2,0xFF7B54},{"Parchment",0xF2E3C2,0x3E2A14,0x9C6B30},{"Lavender",0xECE6FA,0x33285C,0x8A6FD1}};
+#define NT 9
+static const char *fname[]={"Terminal","Clean","Heavy","Typewriter"};
+static int font_id;
 static void target(gfxScreen_t s){fb=gfxGetFramebuffer(s,GFX_LEFT,NULL,NULL);fh=s==GFX_TOP?400:320;}
 static void put(int x,int y,int r,int g,int b){if(x<0||y<0||x>=240||y>=fh)return;u8 *p=fb+(y*240+x)*3;p[0]=b;p[1]=g;p[2]=r;}
-static void fill(int v){memset(fb,v,240*fh*3);}
+static void rgb(int x,int y,u32 c){put(x,y,c>>16,(c>>8)&255,c&255);}
+static void fill(int v){u32 c=T[dark].bg;for(int i=0;i<240*fh;i++){fb[i*3]=c;fb[i*3+1]=c>>8;fb[i*3+2]=c>>16;}}
 static void str(int x,int y,const char *s,int n,int v){
-    const u8 *font=(const u8*)consoleGetDefault()->font.gfx;
-    for(;*s&&*s!='\n'&&n--;s++,x+=8)for(int j=0;j<8;j++)for(int i=0;i<8;i++)
-        if(font[(u8)*s*8+j]&(0x80>>i))put(x+i,y+j,v,v,v);
+    const u8 *term=(const u8*)consoleGetDefault()->font.gfx;
+    u32 c=v==180?T[dark].ac:T[dark].fg;
+    for(;*s&&*s!='\n'&&n--;s++,x+=8){
+        u8 ch=*s; if(ch<32||ch>126)ch='?';
+        const u8 *g=font_id?fonts[font_id-1][ch-32]:term+(u8)*s*8;
+        for(int j=0;j<(font_id?10:8);j++)for(int i=0;i<8;i++)if(g[j]&(0x80>>i))rgb(x+i,y+j,c);
+    }
 }
 static void box(int x,int y,int w,int h){
-    for(int t=0;t<2;t++){for(int i=0;i<w;i++){put(x+i,y+t,230,40,40);put(x+i,y+h-1-t,230,40,40);}
-    for(int i=0;i<h;i++){put(x+t,y+i,230,40,40);put(x+w-1-t,y+i,230,40,40);}}
+    for(int t=0;t<2;t++){for(int i=0;i<w;i++){rgb(x+i,y+t,T[dark].ac);rgb(x+i,y+h-1-t,T[dark].ac);}
+    for(int i=0;i<h;i++){rgb(x+t,y+i,T[dark].ac);rgb(x+w-1-t,y+i,T[dark].ac);}}
 }
 static void show(void){gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();}
 static void message(const char *m){target(GFX_TOP);fill(0);str(8,190,m,28,255);target(GFX_BOTTOM);fill(0);show();}
@@ -175,6 +189,7 @@ static void draw(void){
         int bg=dark?0:235,fg=dark?200:20;
         for(int side=0;side<2;side++){ /* bottom is the left page */
             target(side?GFX_TOP:GFX_BOTTOM);fill(bg);
+            if(dark)for(int y=2;y<318;y++){rgb(1,y,T[dark].ac);rgb(238,y,T[dark].ac);}
             if(page+side>=ntext)continue;
             const char *t=text+starts[page+side],*end=text+starts[page+side+1];
             for(int row=0;t<end&&row<ROWS;row++){
@@ -319,9 +334,9 @@ static void pick(char *out){
 }
 static void config(int write){
     FILE *f=fopen(DIR_"settings.txt",write?"w":"r");if(!f)return;
-    if(write)fprintf(f,"%s\n%s\n%d %d %d %d %d\n",bdir,mdir,shuffle,resume,dark,rtl,wide);
-    else if(fscanf(f,"%255[^\n]\n%255[^\n]\n%d %d %d %d %d",bdir,mdir,&shuffle,&resume,&dark,&rtl,&wide)<2){strcpy(bdir,DIR_);strcpy(mdir,DIR_);}
-    wide&=3;fclose(f);
+    if(write)fprintf(f,"%s\n%s\n%d %d %d %d %d %d\n",bdir,mdir,shuffle,resume,dark,rtl,wide,font_id);
+    else if(fscanf(f,"%255[^\n]\n%255[^\n]\n%d %d %d %d %d %d",bdir,mdir,&shuffle,&resume,&dark,&rtl,&wide,&font_id)<2){strcpy(bdir,DIR_);strcpy(mdir,DIR_);}
+    wide&=3;font_id&=3;dark=(unsigned)dark%NT;fclose(f);
 }
 static Thread th;static int dsp;
 static void music(int on){
@@ -335,30 +350,31 @@ static void music(int on){
 static int settings(void){
     int at=0;const char *yn[]={"off","on"};
     while(aptMainLoop()){
-        char l[10][40];
+        char l[11][40];
         snprintf(l[0],40,"Books folder");snprintf(l[1],40,"Audio folder");
         snprintf(l[2],40,"Shuffle: %s",yn[!!shuffle]);snprintf(l[3],40,"Resume on start: %s",yn[!!resume]);
-        snprintf(l[4],40,"Dark text mode: %s",yn[!!dark]);snprintf(l[5],40,"Manga (right to left): %s",yn[!!rtl]);
-        snprintf(l[6],40,"Comic zoom: %d%%",(int)(Z[wide]*100));snprintf(l[7],40,"Button mapping");snprintf(l[8],40,"Controls help");snprintf(l[9],40,"Exit app");
+        snprintf(l[4],40,"Theme: %s",T[dark].name);snprintf(l[5],40,"Manga (right to left): %s",yn[!!rtl]);
+        snprintf(l[6],40,"Comic zoom: %d%%",(int)(Z[wide]*100));snprintf(l[7],40,"Button mapping");snprintf(l[8],40,"Controls help");snprintf(l[9],40,"Font: %s",fname[font_id]);snprintf(l[10],40,"Exit app");
         target(GFX_TOP);fill(0);str(8,8,"Settings",28,255);
-        for(int i=0;i<10;i++){str(8,40+i*20,i==at?">":" ",1,255);str(20,40+i*20,l[i],27,255);}
+        for(int i=0;i<11;i++){str(8,40+i*20,i==at?">":" ",1,255);str(20,40+i*20,l[i],27,255);}
         str(8,250,"Books:",28,180);str(8,262,bdir,28,255);str(8,282,"Audio:",28,180);str(8,294,mdir,28,255);
         target(GFX_BOTTOM);fill(0);str(8,20,"A change   B back",28,255);show();
         u32 k=wait_key();
         if(k&(KEY_B|KEY_START))break;
         if(k&KEY_UP&&at>0)at--;
-        if(k&KEY_DOWN&&at<9)at++;
+        if(k&KEY_DOWN&&at<10)at++;
         if(!(k&KEY_A))continue;
         if(at==0){pick(bdir);close_book();scan(bdir,books,&nbooks,".cbz",".epub");sel=0;}
         if(at==1){pick(mdir);music(1);}
         if(at==2)shuffle=!shuffle;
         if(at==3)resume=!resume;
-        if(at==4)dark=!dark;
+        if(at==4)dark=(dark+1)%NT;
+        if(at==9)font_id=(font_id+1)%4;
         if(at==5)rtl=!rtl;
         if(at==6)wide=(wide+1)&3;
         if(at==7)remap();
         if(at==8)controls();
-        if(at==9){config(1);return 1;}
+        if(at==10){config(1);return 1;}
     }
     config(1);return 0;
 }
