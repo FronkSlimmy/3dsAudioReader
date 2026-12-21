@@ -24,7 +24,7 @@ static int nbooks, nsongs, npages, page, sel, track;
 static mz_zip_archive zip;
 static unsigned char *img; static int iw, ih, wide, sx, sy;
 static char *text; static size_t tlen; static int *starts, ntext, is_epub;
-static volatile int quit, paused, skip;
+static volatile int quit, paused, skip, seek;
 
 static char bdir[256]=DIR_, mdir[256]=DIR_; static int shuffle,resume=1,dark,rtl=1,lastsel;
 static int ext(const char *n, const char *e){size_t a=strlen(n),b=strlen(e);return a>b&&!strcasecmp(n+a-b,e);}
@@ -41,8 +41,10 @@ static void audio(void *arg){
         if(mpg123_open(m,path)==MPG123_OK && mpg123_getformat(m,&rate,&ch,&enc)==MPG123_OK){
             ndspChnReset(0); ndspChnSetRate(0,rate);
             ndspChnSetFormat(0,ch==2?NDSP_FORMAT_STEREO_PCM16:NDSP_FORMAT_MONO_PCM16);
+            ndspChnSetPaused(0,paused); seek=0;
             memset(w,0,sizeof w); w[0].status=w[1].status=NDSP_WBUF_DONE;
             while(!quit&&!skip){
+                if(seek){off_t to=mpg123_tell(m)+(off_t)seek*rate;seek=0;mpg123_seek(m,to<0?0:to,SEEK_SET);ndspChnWaveBufClear(0);w[0].status=w[1].status=NDSP_WBUF_DONE;i=0;}
                 if(w[i].status!=NDSP_WBUF_DONE&&w[i].status!=NDSP_WBUF_FREE){svcSleepThread(5000000);continue;}
                 size_t done=0; s16 *d=buf+i*8192;
                 int e=mpg123_read(m,(void*)d,16384,&done);
@@ -52,7 +54,7 @@ static void audio(void *arg){
             while(!quit&&!skip&&ndspChnIsPlaying(0))svcSleepThread(10000000);
             mpg123_close(m);
         } else svcSleepThread(200000000);
-        ndspChnWaveBufClear(0); track=shuffle&&nsongs>1?(track+1+rand()%(nsongs-1))%nsongs:(track+1)%nsongs;
+        ndspChnWaveBufClear(0); if(skip<0)track=(track+nsongs-1)%nsongs;else track=shuffle&&nsongs>1?(track+1+rand()%(nsongs-1))%nsongs:(track+1)%nsongs;
     }
     linearFree(buf); mpg123_delete(m);
 }
@@ -114,21 +116,73 @@ static void blit(const u8 *s,int w,int h,float k,int ox,int oy,int dx,int dy){
         for(int x=0;x<240&&x+ox<dw;x++){const u8 *p=row+(((x+ox)*st)>>16)*3;put(x+dx,y+dy,p[0],p[1],p[2]);}}
 }
 
+#define NA 9
+static const char *act[NA]={"Next page","Previous page","Comic zoom","Play/pause","Next track","Previous track","Forward 15s","Back 15s","Library"};
+static u32 key[NA]={KEY_A,KEY_B,KEY_Y,KEY_X,KEY_TOUCH,0,KEY_R,KEY_L,KEY_SELECT};
+static const u32 btn[]={KEY_A,KEY_B,KEY_X,KEY_Y,KEY_L,KEY_R,KEY_SELECT,KEY_TOUCH};
+static const char *bname(u32 k){const char *n[]={"A","B","X","Y","L","R","SELECT","Touch"};for(int i=0;i<8;i++)if(btn[i]==k)return n[i];return "none";}
+/* console is held turned clockwise: translate D-pad/Circle Pad to what the reader sees */
+static u32 rot(u32 k){
+    u32 o=k&~(KEY_UP|KEY_DOWN|KEY_LEFT|KEY_RIGHT);
+    if(k&KEY_LEFT)o|=KEY_DUP;
+    if(k&KEY_RIGHT)o|=KEY_DDOWN;
+    if(k&KEY_UP)o|=KEY_DRIGHT;
+    if(k&KEY_DOWN)o|=KEY_DLEFT;
+    return o;
+}
+static u32 wait_key(void){u32 k=0;while(aptMainLoop()&&!k){hidScanInput();k=rot(hidKeysDown());gspWaitForVBlank();}return k;}
+static void keyfile(int write){
+    FILE *f=fopen(DIR_"keys.txt",write?"w":"r");if(!f)return;
+    for(int i=0;i<NA;i++){unsigned v=key[i];if(write)fprintf(f,"%u\n",v);else if(fscanf(f,"%u",&v)==1)key[i]=v;}
+    fclose(f);
+}
+static void remap(void){
+    int at=0;
+    while(aptMainLoop()){
+        target(GFX_TOP);fill(0);str(8,8,"Button mapping",28,255);
+        for(int i=0;i<NA;i++){str(8,36+i*20,i==at?">":" ",1,255);str(20,36+i*20,act[i],15,255);str(172,36+i*20,bname(key[i]),8,255);}
+        target(GFX_BOTTOM);fill(0);str(8,20,"A change  X clear  B back",28,255);str(8,40,"Y restore defaults",28,255);show();
+        u32 k=wait_key();
+        if(k&KEY_B)break;
+        if(k&KEY_UP&&at>0)at--;
+        if(k&KEY_DOWN&&at<NA-1)at++;
+        if(k&KEY_X)key[at]=0;
+        if(k&KEY_Y){u32 d[NA]={KEY_A,KEY_B,KEY_Y,KEY_X,KEY_TOUCH,0,KEY_R,KEY_L,KEY_SELECT};memcpy(key,d,sizeof d);}
+        if(k&KEY_A){
+            target(GFX_BOTTOM);fill(0);str(8,20,"Press the new button",28,255);str(8,40,"START cancels",28,255);show();
+            u32 n=wait_key();
+            for(int b=0;b<8;b++)if(n&btn[b]){
+                for(int i=0;i<NA;i++)if(key[i]==btn[b])key[i]=key[at]; /* swap */
+                key[at]=btn[b];break;
+            }
+        }
+    }
+    keyfile(1);
+}
+static void controls(void){
+    target(GFX_TOP);fill(0);str(8,8,"Your buttons",28,255);
+    for(int i=0;i<NA;i++){str(8,28+i*14,act[i],15,255);str(172,28+i*14,bname(key[i]),8,255);}
+    const char *t[]={"COMICS (CBZ)","D-pad/Circle: scroll page","Zoomed top, full page below","","BOOKS (EPUB)","Two pages; left one first","Page buttons turn both","","LIBRARY","D-pad: choose  A: open","B: back to book","","START: settings","Audio buttons work anywhere"};
+    for(int i=0;i<14;i++)str(8,166+i*14,t[i],28,255);
+    target(GFX_BOTTOM);fill(0);str(8,20,"B back",28,255);show();
+    while(aptMainLoop()&&!(wait_key()&(KEY_B|KEY_START)));
+}
 static const float Z[]={1,1.5f,2,3};
 static void draw(void){
     int total=is_epub?ntext:npages; char info[64];
     snprintf(info,sizeof info,"%d/%d%s",total?page+1:0,total,paused?" paused":"");
     if(is_epub){
         int bg=dark?0:235,fg=dark?200:20;
-        target(GFX_TOP);fill(bg);str(8,8,books[lastsel],28,fg);str(8,24,info,28,fg);
-        if(nsongs)str(8,48,songs[track],28,fg);
-        str(8,380,"SELECT library START settings",29,fg);
-        target(GFX_BOTTOM);fill(bg);
-        const char *s=text+starts[page],*end=text+starts[page+1];
-        for(int row=0;s<end&&row<ROWS;row++){
-            int n=0;while(s+n<end&&n<COLS&&s[n]!='\n')n++;
-            str(4,4+row*10,s,n,fg);s+=n;if(s<end&&*s=='\n')s++;
+        for(int side=0;side<2;side++){ /* bottom is the left page */
+            target(side?GFX_TOP:GFX_BOTTOM);fill(bg);
+            if(page+side>=ntext)continue;
+            const char *t=text+starts[page+side],*end=text+starts[page+side+1];
+            for(int row=0;t<end&&row<ROWS;row++){
+                int n=0;while(t+n<end&&n<COLS&&t[n]!='\n')n++;
+                str(4,4+row*10,t,n,fg);t+=n;if(t<end&&*t=='\n')t++;
+            }
         }
+        target(GFX_TOP);str(8,346,info,28,fg);if(nsongs)str(8,362,songs[track],28,fg);
     } else {
         target(GFX_TOP);fill(0);
         float k=240.f/iw*Z[wide];
@@ -191,7 +245,7 @@ static int open_book(void){
     if(!total){is_epub=0;return 0;}
     char p[600];snprintf(p,sizeof p,DIR_".data/%s.pos",books[sel]);
     FILE *f=fopen(p,"r");if(f){if(fscanf(f,"%d",&at)!=1)at=0;fclose(f);}
-    page=at>=0&&at<total?at:0;load_page();save();return 1;
+    page=at>=0&&at<total?at:0;if(is_epub)page&=~1;load_page();save();return 1;
 }
 
 #define TW 100
@@ -254,7 +308,7 @@ static void pick(char *out){
         target(GFX_TOP);fill(0);str(8,8,cur,28,255);
         for(int i=at/30*30,r=0;i<n&&r<30;i++,r++){str(8,32+r*11,i==at?">":" ",1,255);str(20,32+r*11,dirs[i],27,255);}
         target(GFX_BOTTOM);fill(0);str(8,20,"A open folder  B up",28,255);str(8,35,"Y use this one X cancel",28,255);show();
-        u32 k=0;while(aptMainLoop()&&!k){hidScanInput();k=hidKeysDown();gspWaitForVBlank();}
+        u32 k=wait_key();
         if(k&KEY_X)return;
         if(k&KEY_Y){strcpy(out,cur);return;}
         if(k&KEY_UP&&at>0)at--;
@@ -281,19 +335,19 @@ static void music(int on){
 static int settings(void){
     int at=0;const char *yn[]={"off","on"};
     while(aptMainLoop()){
-        char l[8][40];
-        snprintf(l[0],40,"Books folder");snprintf(l[1],40,"Music folder");
+        char l[10][40];
+        snprintf(l[0],40,"Books folder");snprintf(l[1],40,"Audio folder");
         snprintf(l[2],40,"Shuffle: %s",yn[!!shuffle]);snprintf(l[3],40,"Resume on start: %s",yn[!!resume]);
         snprintf(l[4],40,"Dark text mode: %s",yn[!!dark]);snprintf(l[5],40,"Manga (right to left): %s",yn[!!rtl]);
-        snprintf(l[6],40,"Comic zoom: %d%%",(int)(Z[wide]*100));snprintf(l[7],40,"Exit app");
+        snprintf(l[6],40,"Comic zoom: %d%%",(int)(Z[wide]*100));snprintf(l[7],40,"Button mapping");snprintf(l[8],40,"Controls help");snprintf(l[9],40,"Exit app");
         target(GFX_TOP);fill(0);str(8,8,"Settings",28,255);
-        for(int i=0;i<8;i++){str(8,40+i*20,i==at?">":" ",1,255);str(20,40+i*20,l[i],27,255);}
-        str(8,230,"Books:",28,180);str(8,242,bdir,28,255);str(8,262,"Music:",28,180);str(8,274,mdir,28,255);
+        for(int i=0;i<10;i++){str(8,40+i*20,i==at?">":" ",1,255);str(20,40+i*20,l[i],27,255);}
+        str(8,250,"Books:",28,180);str(8,262,bdir,28,255);str(8,282,"Audio:",28,180);str(8,294,mdir,28,255);
         target(GFX_BOTTOM);fill(0);str(8,20,"A change   B back",28,255);show();
-        u32 k=0;while(aptMainLoop()&&!k){hidScanInput();k=hidKeysDown();gspWaitForVBlank();}
+        u32 k=wait_key();
         if(k&(KEY_B|KEY_START))break;
         if(k&KEY_UP&&at>0)at--;
-        if(k&KEY_DOWN&&at<7)at++;
+        if(k&KEY_DOWN&&at<9)at++;
         if(!(k&KEY_A))continue;
         if(at==0){pick(bdir);close_book();scan(bdir,books,&nbooks,".cbz",".epub");sel=0;}
         if(at==1){pick(mdir);music(1);}
@@ -302,7 +356,9 @@ static int settings(void){
         if(at==4)dark=!dark;
         if(at==5)rtl=!rtl;
         if(at==6)wide=(wide+1)&3;
-        if(at==7){config(1);return 1;}
+        if(at==7)remap();
+        if(at==8)controls();
+        if(at==9){config(1);return 1;}
     }
     config(1);return 0;
 }
@@ -311,7 +367,7 @@ int main(void){
     gfxInitDefault();
     gfxSetScreenFormat(GFX_TOP,GSP_BGR8_OES);gfxSetScreenFormat(GFX_BOTTOM,GSP_BGR8_OES);
     mkdir(DIR_,0777);mkdir(DIR_".data",0777);
-    wide=2;config(0);
+    wide=2;config(0);keyfile(0);
     scan(bdir,books,&nbooks,".cbz",".epub");
     dsp=R_SUCCEEDED(ndspInit());mpg123_init();music(1);
     int reading=0,dirty=1,shown=track;
@@ -321,18 +377,20 @@ int main(void){
     while(aptMainLoop()){
         if(shown!=track){shown=track;if(reading&&is_epub)dirty=1;}
         if(dirty){if(reading)draw();else library_draw();dirty=0;}
-        hidScanInput();u32 k=hidKeysDown(),h=hidKeysHeld();
+        hidScanInput();u32 k=rot(hidKeysDown()),h=rot(hidKeysHeld());
         if(k&KEY_START){if(settings())break;reading=reading&&(is_epub?ntext:npages);dirty=1;continue;}
-        if(k&KEY_X){paused=!paused;ndspChnSetPaused(0,paused);dirty=reading;}
-        if(k&KEY_TOUCH){skip=1;continue;}
+        u32 a=reading?k:k&~(KEY_A|KEY_B); /* A/B are fixed in the library */
+        if(a&key[3]){paused=!paused;ndspChnSetPaused(0,paused);dirty=reading;}
+        if(a&key[4])skip=1;
+        if(a&key[5])skip=-1;
+        if(a&key[6])seek=15;
+        if(a&key[7])seek=-15;
         if(reading){
-            int total=is_epub?ntext:npages,old=page;
-            if(k&KEY_SELECT){reading=0;dirty=1;continue;}
-            {
-                if(k&(KEY_A|KEY_R)&&page<total-1)page++;
-                if(k&(KEY_B|KEY_L)&&page>0)page--;
-            }
-            if(k&KEY_Y&&!is_epub){wide=(wide+1)&3;dirty=1;}
+            int total=is_epub?ntext:npages,old=page,step=is_epub?2:1;
+            if(k&key[8]){reading=0;dirty=1;continue;}
+            if(k&key[0]&&page+step<total)page+=step;
+            if(k&key[1]&&page>=step)page-=step;
+            if(k&key[2]&&!is_epub){wide=(wide+1)&3;dirty=1;}
             int dx=!!(h&KEY_RIGHT)-!!(h&KEY_LEFT),dy=!!(h&KEY_DOWN)-!!(h&KEY_UP);
             if(img&&(dx||dy)){int ox=sx,oy=sy;sx+=dx*14;sy+=dy*14;draw();if(sx==ox&&sy==oy)gspWaitForVBlank();continue;}
             if(page!=old){load_page();save();dirty=1;}
